@@ -216,53 +216,6 @@ void HuSprPauseSet(BOOL value)
     HuSprPauseF = value;
 }
 
-#ifdef BYTESWAPPING
-// HuSprAnimRead byteswaps an animation's raw data in place, so reading the
-// same raw data twice (w01's item roulette makes four texture animations from
-// one file) swapped it back and read garbage offsets (#38). The `valid` check
-// below only recognizes the converted copy, so the raw data -> copy pairs are
-// remembered here; HuSprAnimKill drops a pair when it frees the copy.
-#define ANIM_RAW_MAX 64
-static struct {
-    void *raw;
-    ANIMDATA *anim;
-} animRawTbl[ANIM_RAW_MAX];
-
-static ANIMDATA *AnimRawFind(void *raw)
-{
-    s32 i;
-    for (i = 0; i < ANIM_RAW_MAX; i++) {
-        if (animRawTbl[i].raw == raw) {
-            return animRawTbl[i].anim;
-        }
-    }
-    return NULL;
-}
-
-static void AnimRawSet(void *raw, ANIMDATA *anim)
-{
-    s32 i;
-    for (i = 0; i < ANIM_RAW_MAX; i++) {
-        if (animRawTbl[i].raw == NULL || animRawTbl[i].raw == raw) {
-            animRawTbl[i].raw = raw;
-            animRawTbl[i].anim = anim;
-            return;
-        }
-    }
-}
-
-static void AnimRawDrop(ANIMDATA *anim)
-{
-    s32 i;
-    for (i = 0; i < ANIM_RAW_MAX; i++) {
-        if (animRawTbl[i].anim == anim) {
-            animRawTbl[i].raw = NULL;
-            animRawTbl[i].anim = NULL;
-        }
-    }
-}
-#endif
-
 ANIMDATA *HuSprAnimRead(void *data)
 {
     s16 i;
@@ -273,17 +226,26 @@ ANIMDATA *HuSprAnimRead(void *data)
     ANIMDATA *anim = data;
 #ifdef BYTESWAPPING
     s16 j;
+    // On GC the anim is the file block, so a second read finds it converted and
+    // freeing the block's num frees the anim. Here the anim is a converted copy,
+    // so the file block's header, unused from now on, is marked with the copy and
+    // the copy takes the block's num. A new file at this address replaces the mark.
+    AnimData32b *raw = data;
+    uintptr_t num;
     if (anim->valid == ANIM_DATA_ALLOCATION_VALID) {
         anim->useNum++;
         return anim;
     }
-    if ((anim = AnimRawFind(data)) != NULL) {
+    if (raw->bank == ANIM_DATA_ALLOCATION_VALID) {
+        memcpy(&anim, &raw->pat, sizeof(anim));
         anim->useNum++;
         return anim;
     }
-    anim = HuMemDirectMalloc(HEAP_DATA, sizeof(ANIMDATA));
+    num = HuMemMemoryNumGet(data);
+    anim = HuMemDirectMallocNum(HEAP_DATA, sizeof(ANIMDATA), num);
     byteswap_animdata(data, anim);
     anim->valid = ANIM_DATA_ALLOCATION_VALID;
+    anim->raw = data;
 #else
     if((uintptr_t)anim->bank & ~0xFFFF) {
         anim->useNum++;
@@ -292,7 +254,7 @@ ANIMDATA *HuSprAnimRead(void *data)
 #endif
     bank = (void *)((uintptr_t)anim->bank+(uintptr_t)data);
 #ifdef BYTESWAPPING
-    bank = HuMemDirectMalloc(HEAP_DATA, anim->bankNum * sizeof(ANIMBANK));
+    bank = HuMemDirectMallocNum(HEAP_DATA, anim->bankNum * sizeof(ANIMBANK), num);
     for(i=0; i<anim->bankNum; i++) {
         byteswap_animbankdata(&((AnimBankData32b*)((uintptr_t)anim->bank+(uintptr_t)data))[i], &bank[i]);
     }
@@ -300,7 +262,7 @@ ANIMDATA *HuSprAnimRead(void *data)
     anim->bank = bank;
     pat = (void *)((uintptr_t)anim->pat+(uintptr_t)data);
 #ifdef BYTESWAPPING
-    pat = HuMemDirectMalloc(HEAP_DATA, anim->patNum * sizeof(ANIMPAT));
+    pat = HuMemDirectMallocNum(HEAP_DATA, anim->patNum * sizeof(ANIMPAT), num);
     for(i=0; i<anim->patNum; i++) {
         byteswap_animpatdata(&((AnimPatData32b*)((uintptr_t)anim->pat+(uintptr_t)data))[i], &pat[i]);
     }
@@ -308,7 +270,7 @@ ANIMDATA *HuSprAnimRead(void *data)
     anim->pat = pat;
     bmp = (void *)((uintptr_t)anim->bmp+(uintptr_t)data);
 #ifdef BYTESWAPPING
-    bmp = HuMemDirectMalloc(HEAP_DATA, anim->bmpNum * sizeof(ANIMBMP));
+    bmp = HuMemDirectMallocNum(HEAP_DATA, anim->bmpNum * sizeof(ANIMBMP), num);
     for(i=0; i<anim->bmpNum; i++) {
         byteswap_animbmpdata(&((AnimBmpData32b*)((uintptr_t)anim->bmp+(uintptr_t)data))[i], &bmp[i]);
 #ifdef OPTIMIZED_TEXTURE_LOADING
@@ -345,7 +307,8 @@ ANIMDATA *HuSprAnimRead(void *data)
     }
     anim->useNum = 0;
 #ifdef BYTESWAPPING
-    AnimRawSet(data, anim);
+    raw->bank = ANIM_DATA_ALLOCATION_VALID;
+    memcpy(&raw->pat, &anim, sizeof(anim));
 #endif
     return anim;
 }
@@ -529,10 +492,12 @@ void HuSprAnimKill(ANIMDATA *anim)
         }
 #endif
 #ifdef BYTESWAPPING
-        AnimRawDrop(anim);
         HuMemDirectFree(anim->bank);
         HuMemDirectFree(anim->pat);
         HuMemDirectFree(anim->bmp);
+        if (anim->raw) {
+            HuMemDirectFree(anim->raw);
+        }
 #endif
         HuMemDirectFree(anim);
     }
@@ -752,6 +717,7 @@ ANIMDATA *HuSprAnimMake(s16 sizeX, s16 sizeY, s16 dataFmt)
     pat->layer = layer = HuMemDirectMalloc(HEAP_DATA, sizeof(ANIMLAYER));
     anim->bmp = bmp = HuMemDirectMalloc(HEAP_DATA, sizeof(ANIMBMP));
     anim->valid = ANIM_DATA_ALLOCATION_VALID;
+    anim->raw = NULL;
 #else
     anim = new_anim = HuMemDirectMalloc(HEAP_DATA, sizeof(ANIMDATA)+sizeof(ANIMBANK)+sizeof(ANIMFRAME)
                                             +sizeof(ANIMPAT)+sizeof(ANIMLAYER)+sizeof(ANIMBMP));
